@@ -1,0 +1,16 @@
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.log
+*.local.yml
+*.local.yaml
+*.local.json
+id_rsa*
+id_ed25519*
+private/
+secrets/
+results/
+reports/
+logs/
