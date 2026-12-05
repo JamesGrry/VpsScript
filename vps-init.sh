@@ -12,7 +12,8 @@ usage() {
 
 默认执行 setup，SSH 端口为 22，防火墙为 UFW，测速默认跳过。
 bench 子命令默认打开菜单，也可指定逗号分隔的模块。
-模块  network,ip,hardware,quality4,quality6,trace4,trace6,bgp4,bgp6,all
+模块  network,ip,hardware,quality4,quality6,trace4,trace6,bgp4,bgp6,perf,all
+可选开源报告  network-full,ip-full,hardware-full
 示例  sudo bash vps-init.sh setup --ssh-port 2222 --bench network,ip
       bash vps-init.sh bench --bench bgp4,bgp6
 
@@ -20,6 +21,7 @@ bench 子命令默认打开菜单，也可指定逗号分隔的模块。
 --firewall iptables 适用于已有原生 iptables 防火墙的 VPS。
 --interactive 逐项确认或修改端口，额外端口支持逗号组合。
 --allow 可重复指定。--dry-run 只检查并显示计划，无需 sudo。
+基础测速可以直接使用 root；完整第三方报告可通过 --bench-user root 显式授权。
 EOF
 }
 
@@ -105,13 +107,16 @@ select_modules() {
   local choice entered item alias
   local -a requested
   local -A seen=()
-  local -a available=(network ip hardware quality4 quality6 trace4 trace6 bgp4 bgp6)
+  local -a native=(network ip hardware quality4 quality6 trace4 trace6 bgp4 bgp6 perf)
+  local -a available=("${native[@]}" network-full ip-full hardware-full)
   choice=$1
   if [[ $choice == menu ]]; then
     [[ -t 0 ]] || die '菜单需要交互终端，请用 --bench 指定模块。'
-    printf '%s\n' '1 网络质量     2 IP 质量     3 硬件' \
+    printf '%s\n' '1 网络质量     2 出口 IP / ASN    3 硬件概况' \
       '4 IPv4 质量    5 IPv6 质量   6 IPv4 路由' \
-      '7 IPv6 路由    8 IPv4 BGP    9 IPv6 BGP' 'a 全部         0 跳过'
+      '7 IPv6 路由    8 IPv4 BGP    9 IPv6 BGP' \
+      '10 CPU/磁盘性能' '11 完整开源网络报告   12 完整开源 IP 报告   13 完整开源硬件报告' \
+      'a 全部原生模块（不执行第三方脚本）  0 跳过'
     read -r -p '输入编号或用逗号组合，例如 1,2 > ' entered
     [[ -n $entered && $entered != 0 ]] || return 0
     choice=$entered
@@ -124,13 +129,13 @@ select_modules() {
   for item in "${requested[@]}"; do
     case $item in
       a|all)
-        for alias in "${available[@]}"; do
+        for alias in "${native[@]}"; do
           [[ -n ${seen[$alias]+x} ]] || modules+=("$alias")
           seen[$alias]=1
         done
         continue ;;
-      [1-9]) item=${available[item-1]} ;;
-      network|ip|hardware|quality4|quality6|trace4|trace6|bgp4|bgp6) ;;
+      [1-9]|1[0-3]) item=${available[item-1]} ;;
+      network|ip|hardware|quality4|quality6|trace4|trace6|bgp4|bgp6|perf|network-full|ip-full|hardware-full) ;;
       *) die "未知测速模块 $item" ;;
     esac
     [[ -n ${seen[$item]+x} ]] || modules+=("$item")
@@ -138,48 +143,206 @@ select_modules() {
   done
 }
 
-benchmark_payload() {
-  local work module option joined failed=0
-  local -a check_opts=() dig_modules=()
+bench_get() {
   command -v curl >/dev/null || { printf '%s\n' '请先安装 curl。' >&2; return 1; }
-  work=$(mktemp -d) || return 1
+  curl -fsSL --noproxy '*' --proto '=https' --proto-redir '=https' \
+    --connect-timeout 5 --max-time 15 "$@"
+}
+
+bench_public_ip() {
+  local address
+  address=$(bench_get "-$1" https://api64.ipify.org) || return 1
+  case $1 in
+    4) [[ $address =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1 ;;
+    6) [[ $address == *:* && $address =~ ^[0-9a-fA-F:]+$ ]] || return 1 ;;
+  esac
+  printf '%s\n' "$address"
+}
+
+bench_quality() {
+  local family=$1 target=1.1.1.1
+  [[ $family != 6 ]] || target=2606:4700:4700::1111
+  printf '\nIPv%s 网络质量（单一 Cloudflare 测试目标）\n' "$family"
+  if command -v ip >/dev/null; then
+    if ! ip "-$family" route get "$target"; then
+      printf '%s\n' '到测试目标无可用路由，跳过。'
+      if [[ $family == 6 ]]; then return 0; else return 1; fi
+    fi
+  fi
+  if command -v ping >/dev/null; then
+    LC_ALL=C ping "-$family" -c 4 -W 2 "$target" ||
+      printf '%s\n' 'ICMP 探测失败或存在丢包。'
+  else
+    printf '%s\n' '缺少 iputils-ping，跳过 ICMP 检测。'
+  fi
+  printf '%s\n' 'HTTPS 测试，最大下载 5 MB，最长 20 秒。'
+  bench_get "-$family" --max-time 20 --max-filesize 5000000 -o /dev/null \
+    -w 'HTTP=%{http_code} TCP=%{time_connect}s TLS=%{time_appconnect}s TTFB=%{time_starttransfer}s total=%{time_total}s download=%{size_download}B speed=%{speed_download}B/s\n' \
+    'https://speed.cloudflare.com/__down?bytes=5000000'
+}
+
+bench_ip() {
+  local family=$1 address result prefix asns asn holder
+  printf '\nIPv%s 出口 IP 与 BGP 公告信息\n' "$family"
+  if ! address=$(bench_public_ip "$family"); then
+    printf '%s\n' '未能验证该地址族的公网出口。'
+    if [[ $family == 6 ]]; then return 0; else return 1; fi
+  fi
+  printf '公网出口 IP %s\n' "$address"
+  if command -v getent >/dev/null; then
+    printf '%s\n' '主机名反向查询'
+    timeout 8 getent hosts "$address" || printf '%s\n' '无解析结果或查询超时。'
+  fi
+  if ! command -v python3 >/dev/null; then
+    printf '%s\n' '缺少 python3，跳过 BGP 解析。'
+    return 1
+  fi
+  result=$(bench_get --get --data-urlencode "resource=$address" \
+    https://stat.ripe.net/data/network-info/data.json | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+if r.get("status") != "ok":
+    sys.exit(1)
+d = r["data"]
+print(str(d.get("prefix") or "N/A") + "\t" + " ".join(str(a) for a in d.get("asns") or []))
+') || { printf '%s\n' 'RIPEstat 公告查询失败。'; return 1; }
+  IFS=$'\t' read -r prefix asns <<< "$result"
+  printf '公告前缀 %s\n' "$prefix"
+  if [[ -z $asns ]]; then
+    printf '%s\n' '未返回起源 ASN。'
+    return 0
+  fi
+  for asn in $asns; do
+    [[ $asn =~ ^[0-9]+$ ]] || continue
+    holder=$(bench_get --get --data-urlencode "resource=AS$asn" \
+      https://stat.ripe.net/data/as-overview/data.json | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+if r.get("status") != "ok":
+    sys.exit(1)
+print(r["data"].get("holder") or "N/A")
+') || holder='名称查询失败'
+    printf 'AS%s %s\n' "$asn" "$holder"
+  done
+}
+
+bench_trace() {
+  local family=$1 target=1.1.1.1
+  [[ $family != 6 ]] || target=2606:4700:4700::1111
+  printf '\nIPv%s 出站路由 → %s\n' "$family" "$target"
+  if command -v ip >/dev/null && ! ip "-$family" route get "$target" >/dev/null 2>&1; then
+    printf '%s\n' '到测试目标无可用路由，跳过。'
+    if [[ $family == 6 ]]; then return 0; else return 1; fi
+  fi
+  if command -v traceroute >/dev/null; then
+    timeout 45 traceroute "-$family" -n -q 1 -w 2 -m 20 "$target"
+  else
+    printf '%s\n' '缺少 traceroute，请安装 Ubuntu/Debian 官方仓库中的 traceroute。'
+    return 1
+  fi
+}
+
+bench_hardware() {
+  printf '\n硬件概况\n'
+  uname -m -r
+  uptime || true
+  command -v lscpu >/dev/null && LC_ALL=C lscpu || true
+  command -v free >/dev/null && free -h || true
+  df -hT /
+  command -v lsblk >/dev/null && lsblk -o NAME,SIZE,TYPE,FSTYPE || true
+  printf '%s\n' '性能实测请选 perf 模块。'
+}
+
+bench_perf() {
+  local available_kb filesystem threads failed=0
+  printf '\n有界 CPU 与磁盘性能测试\n'
+  if command -v sysbench >/dev/null; then
+    sysbench cpu --threads=1 --time=5 --cpu-max-prime=10000 run || failed=1
+    threads=$(nproc 2>/dev/null || printf '1')
+    (( threads <= 4 )) || threads=4
+    if (( threads > 1 )); then
+      sysbench cpu --threads="$threads" --time=5 --cpu-max-prime=10000 run || failed=1
+    fi
+  else
+    printf '%s\n' '未安装 sysbench，跳过 CPU 性能测试。'
+  fi
+  if command -v fio >/dev/null && [[ $(fio --version 2>/dev/null) == fio-* ]]; then
+    filesystem=$(stat -f -c %T .)
+    available_kb=$(df -Pk . | awk 'NR==2 {print $4}')
+    if [[ $filesystem == tmpfs || $filesystem == ramfs ]]; then
+      printf '%s\n' '测试目录是内存文件系统，跳过磁盘测试。'
+    elif [[ ! $available_kb =~ ^[0-9]+$ ]] || (( available_kb < 131072 )); then
+      printf '%s\n' '剩余空间不足 128 MiB，跳过磁盘测试。'
+    else
+      printf '测试文件位于 %s，最多 64 MiB。\n' "$PWD"
+      if timeout 30 fio --name=seqwrite --filename=fio-sample.bin --size=64M \
+        --rw=write --bs=1M --direct=1 --ioengine=psync --fsync_on_close=1 \
+        --runtime=10 --group_reporting; then
+        timeout 30 fio --name=randread --filename=fio-sample.bin --size=64M \
+          --io_size=16M --rw=randread --bs=4k --direct=1 --ioengine=psync \
+          --runtime=10 --group_reporting || failed=1
+      else
+        failed=1
+      fi
+    fi
+  else
+    printf '%s\n' '未安装 Flexible I/O Tester (fio)，跳过磁盘测试。'
+  fi
+  printf '%s\n' '需要性能工具时，可从系统 apt 仓库安装 sysbench fio。'
+  return "$failed"
+}
+
+bench_full() {
+  local repo commit checksum file
+  case $1 in
+    network-full)
+      repo=NetQuality; file=net.sh
+      commit=709e7670e9b2c8be7fa6cfbfb1d606c789dd5ad9
+      checksum=6c40fe1ae40d969255cb63075c94882733b82ba43831341eb1aadeea7b1fbfcd ;;
+    ip-full)
+      repo=IPQuality; file=ip.sh
+      commit=625a7750e34ab10f5f70c9f806e654f6d066ad9a
+      checksum=5dd9e105cbf39bcbcf4143339ae9c2a6335a123690135097847e8b39b9c2a8ea ;;
+    hardware-full)
+      repo=HardwareQuality; file=hardware.sh
+      commit=229e1934dc4681c4e2e304f25996ad85c4025f16
+      checksum=73e032ef5409e014cca411a71c677a76db19a94ef0a96a73827b41b2059cd86c ;;
+  esac
+  printf '\n可选开源完整检测 xykt/%s @ %s\n' "$repo" "$commit"
+  printf '%s\n' '此模块可能下载其他工具、安装依赖、使用外部检测服务。'
+  bench_get --max-time 90 "https://raw.githubusercontent.com/xykt/$repo/$commit/$file" -o "$file" ||
+    return 1
+  printf '%s  %s\n' "$checksum" "$file" | sha256sum -c - || return 1
+  bash "./$file"
+}
+
+benchmark_payload() {
+  local work module part failed=0
+  local -A completed=()
+  local -a parts
+  work=$(mktemp -d /var/tmp/vps-bench.XXXXXXXX) || return 1
   trap 'rm -rf -- "$work"' EXIT
   cd "$work" || exit 1
+  export LC_ALL=C
   for module in "$@"; do
     case $module in
-      network) check_opts+=(-N) ;;
-      ip) check_opts+=(-I) ;;
-      hardware) check_opts+=(-H) ;;
-      *) dig_modules+=("$module") ;;
+      network) parts=(quality4 quality6) ;;
+      ip) parts=(bgp4 bgp6) ;;
+      *) parts=("$module") ;;
     esac
+    for part in "${parts[@]}"; do
+      if [[ -n ${completed[$part]+x} ]]; then continue; fi
+      completed[$part]=1
+      case $part in
+        quality4|quality6) bench_quality "${part: -1}" || failed=1 ;;
+        bgp4|bgp6) bench_ip "${part: -1}" || failed=1 ;;
+        trace4|trace6) bench_trace "${part: -1}" || failed=1 ;;
+        hardware) bench_hardware || failed=1 ;;
+        perf) bench_perf || failed=1 ;;
+        network-full|ip-full|hardware-full) bench_full "$part" || failed=1 ;;
+      esac
+    done
   done
-
-  if (( ${#check_opts[@]} )); then
-    if curl -fsSL --proto '=https' --proto-redir '=https' \
-      --connect-timeout 15 --max-time 90 'https://Check.Place' -o check-place.sh \
-      && [[ -s check-place.sh ]]; then
-      for option in "${check_opts[@]}"; do
-        printf '\nCheck.Place %s\n' "$option"
-        bash ./check-place.sh "$option" || failed=1
-      done
-    else
-      printf '%s\n' 'Check.Place 下载失败。' >&2
-      failed=1
-    fi
-  fi
-
-  if (( ${#dig_modules[@]} )); then
-    joined=$(IFS=,; printf '%s' "${dig_modules[*]}")
-    printf '\nDigVPS %s\n' "$joined"
-    if curl -fsSL --proto '=https' --proto-redir '=https' \
-      --connect-timeout 15 --max-time 90 'https://benchmark.digvps.com/install.sh' \
-      -o digvps.sh && [[ -s digvps.sh ]]; then
-      bash ./digvps.sh --modules "$joined" || failed=1
-    else
-      printf '%s\n' 'DigVPS 下载失败。' >&2
-      failed=1
-    fi
-  fi
   exit "$failed"
 }
 
@@ -343,7 +506,8 @@ setup_vps() {
 
   apt-get update
   DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y \
-    ufw iptables fail2ban python3-systemd curl ca-certificates
+    ufw iptables fail2ban python3-systemd curl ca-certificates \
+    iproute2 iputils-ping traceroute python3 procps util-linux
   staging=$(mktemp -d)
   trap 'rm -rf -- "$staging"' EXIT
 
@@ -435,20 +599,36 @@ fi
 if [[ $mode == bench && -z $bench_selection ]]; then bench_selection=menu; fi
 if [[ -n $bench_selection ]]; then select_modules "$bench_selection"; fi
 
-if (( ${#modules[@]} )) && [[ $EUID == 0 ]]; then
-  bench_user=${bench_user:-${SUDO_USER:-}}
-  [[ -n $bench_user ]] || die '请使用普通账号测速，或通过 --bench-user 指定 VPS 上的普通账号。'
-  uid=$(id -u -- "$bench_user") || die "找不到测速账号 $bench_user"
-  (( uid != 0 )) || die '测速账号必须是普通用户。'
+if (( ${#modules[@]} )); then
+  external_bench=0
+  for module in "${modules[@]}"; do
+    case $module in *-full) external_bench=1 ;; esac
+  done
+  if [[ $bench_user == root ]]; then
+    [[ $EUID == 0 ]] || die '以 root 测速需要先使用 root 登录或 sudo 执行。'
+    if (( external_bench )); then
+      printf '%s\n' '已选择以 root 执行第三方完整测速脚本。' >&2
+    fi
+  elif [[ $EUID == 0 ]]; then
+    bench_user=${bench_user:-${SUDO_USER:-}}
+    if (( external_bench )); then
+      [[ -n $bench_user ]] || die '完整第三方报告请指定 --bench-user 普通账号，或显式授权 --bench-user root。'
+      uid=$(id -u -- "$bench_user") || die "找不到测速账号 $bench_user"
+      (( uid != 0 )) || die '如确认以 root 执行第三方脚本，请显式指定 --bench-user root。'
+    else
+      bench_user=${bench_user:-root}
+      id -u -- "$bench_user" >/dev/null || die "找不到测速账号 $bench_user"
+    fi
+  fi
 fi
 
 if [[ $mode == setup ]]; then setup_vps; fi
 if (( ${#modules[@]} )); then
-  # The upstream scripts execute under the invoking or explicitly selected non-root account.
-  if [[ $EUID == 0 ]]; then
-    runuser -u "$bench_user" -- bash -c "$(declare -f benchmark_payload)"$'\nbenchmark_payload "$@"' \
+  # Run as the selected account.
+  if [[ $EUID == 0 && $bench_user != root ]]; then
+    runuser -u "$bench_user" -- bash -c "$(declare -f bench_get bench_public_ip bench_quality bench_ip bench_trace bench_hardware bench_perf bench_full benchmark_payload)"$'\nset -euo pipefail\nbenchmark_payload "$@"' \
       vps-bench "${modules[@]}"
   else
-    benchmark_payload "${modules[@]}"
+    ( benchmark_payload "${modules[@]}" )
   fi
 fi
