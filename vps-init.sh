@@ -313,7 +313,13 @@ bench_full() {
   bench_get --max-time 90 "https://raw.githubusercontent.com/xykt/$repo/$commit/$file" -o "$file" ||
     return 1
   printf '%s  %s\n' "$checksum" "$file" | sha256sum -c - || return 1
-  bash "./$file"
+  # Full reports use Unicode charts; preserve a working UTF-8 locale.
+  if [[ $(locale charmap 2>/dev/null || true) != UTF-8 ]] &&
+    [[ $(LC_ALL=C.UTF-8 locale charmap 2>/dev/null || true) == UTF-8 ]]; then
+    LC_ALL=C.UTF-8 bash "./$file"
+  else
+    bash "./$file"
+  fi
 }
 
 benchmark_payload() {
@@ -323,7 +329,6 @@ benchmark_payload() {
   work=$(mktemp -d /var/tmp/vps-bench.XXXXXXXX) || return 1
   trap 'rm -rf -- "$work"' EXIT
   cd "$work" || exit 1
-  export LC_ALL=C
   for module in "$@"; do
     case $module in
       network) parts=(quality4 quality6) ;;
