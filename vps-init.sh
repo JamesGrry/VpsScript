@@ -4,22 +4,23 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 用法
-  sudo bash vps-init.sh [setup] [--ssh-port PORT] [--firewall ufw|iptables]
+  sudo bash vps-init.sh [setup] [--ssh-port PORT] [--firewall auto|ufw|iptables]
       [--interactive] [--vless-port PORT|off] [--hy2-port PORT|off]
       [--hop-range START-END|off] [--allow PORT/tcp|PORT/udp] [--dry-run]
-      [--bench MODULES|menu] [--bench-user USER]
-  bash vps-init.sh bench [--bench MODULES|menu] [--bench-user USER]
+      [--bench MODULES|menu|off] [--bench-user USER]
+  bash vps-init.sh bench [--bench MODULES|menu|off] [--bench-user USER]
 
-默认执行 setup，SSH 端口为 22，防火墙为 UFW，测速默认跳过。
+默认一键初始化端口、防火墙、Fail2ban，并执行全部原生测速。
+默认 SSH 22，自动选择主机防火墙；--bench off 或 --no-bench 仅初始化。
 bench 子命令默认打开菜单，也可指定逗号分隔的模块。
 模块  network,ip,hardware,quality4,quality6,trace4,trace6,bgp4,bgp6,perf,all
-可选开源报告  network-full,ip-full,hardware-full
+可选开源报告  network-full,ip-full,hardware-full；all-full 包含原生及完整报告。
 示例  sudo bash vps-init.sh setup --ssh-port 2222 --bench network,ip
       bash vps-init.sh bench --bench bgp4,bgp6
 
 --ssh-port 配置防火墙和 Fail2ban，同时保留已探测到的 SSH 端口。
---firewall iptables 适用于已有原生 iptables 防火墙的 VPS。
---interactive 逐项确认或修改端口，额外端口支持逗号组合。
+--firewall auto 自动识别 UFW 或常见的原生 iptables 防火墙。
+--interactive 逐项确认端口并选择测速模块，可用 --bench 覆盖测速选项。
 --allow 可重复指定。--dry-run 只检查并显示计划，无需 sudo。
 基础测速可以直接使用 root；完整第三方报告可通过 --bench-user root 显式授权。
 EOF
@@ -105,7 +106,7 @@ print_port_plan() {
 
 select_modules() {
   local choice entered item alias
-  local -a requested
+  local -a requested group
   local -A seen=()
   local -a native=(network ip hardware quality4 quality6 trace4 trace6 bgp4 bgp6 perf)
   local -a available=("${native[@]}" network-full ip-full hardware-full)
@@ -116,20 +117,22 @@ select_modules() {
       '4 IPv4 质量    5 IPv6 质量   6 IPv4 路由' \
       '7 IPv6 路由    8 IPv4 BGP    9 IPv6 BGP' \
       '10 CPU/磁盘性能' '11 完整开源网络报告   12 完整开源 IP 报告   13 完整开源硬件报告' \
-      'a 全部原生模块（不执行第三方脚本）  0 跳过'
-    read -r -p '输入编号或用逗号组合，例如 1,2 > ' entered
-    [[ -n $entered && $entered != 0 ]] || return 0
-    choice=$entered
+      'a 全部原生模块   f 原生及完整报告   0 跳过'
+    read -r -p '输入编号或用逗号组合，例如 1,2；回车执行原生全部 > ' entered
+    choice=${entered:-all}
   fi
 
   choice=${choice// /}
+  [[ $choice != off && $choice != 0 ]] || return 0
   [[ -n $choice && $choice != ,* && $choice != *, && $choice != *,,* ]] \
     || die '测速模块请以逗号分隔。'
   IFS=, read -r -a requested <<< "$choice"
   for item in "${requested[@]}"; do
     case $item in
-      a|all)
-        for alias in "${native[@]}"; do
+      a|all|f|all-full)
+        group=("${native[@]}")
+        if [[ $item == f || $item == all-full ]]; then group=("${available[@]}"); fi
+        for alias in "${group[@]}"; do
           [[ -n ${seen[$alias]+x} ]] || modules+=("$alias")
           seen[$alias]=1
         done
@@ -355,6 +358,23 @@ service_enabled() {
   systemctl is-active --quiet "$1" || systemctl is-enabled --quiet "$1"
 }
 
+detect_firewall() {
+  local status rules last
+  firewall=ufw
+  if command -v ufw >/dev/null; then
+    status=$(LC_ALL=C ufw status) || die '无法确认 UFW 状态，请先检查主机防火墙。'
+    if [[ $status == 'Status: active'* ]]; then return 0; fi
+  fi
+  if command -v iptables >/dev/null; then
+    rules=$(iptables -w -S INPUT)
+    last=${rules##*$'\n'}
+    if [[ $last == '-A INPUT -j REJECT --reject-with icmp-host-prohibited' ]] ||
+      grep -Fxq -- '-P INPUT DROP' <<< "$rules"; then
+      firewall=iptables
+    fi
+  fi
+}
+
 check_firewall() {
   local rules manager
   for manager in firewalld.service nftables.service; do
@@ -390,8 +410,16 @@ check_firewall() {
 }
 
 find_ssh_ports() {
-  local detected live_port port
-  detected=$(ss -H -ltnp | awk '/"sshd"/ { sub(/^.*:/, "", $4); print $4 }')
+  local detected= live_port port
+  if command -v ss >/dev/null; then
+    detected=$(ss -H -ltnp | awk '/"sshd"/ { sub(/^.*:/, "", $4); print $4 }')
+  else
+    if command -v sshd >/dev/null; then
+      detected=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}' || true)
+    fi
+    [[ -n $detected || -n ${SSH_CONNECTION:-} ]] ||
+      die '缺少 ss 且无法识别 SSH 监听，请先安装 iproute2 后再执行。'
+  fi
   if [[ -n ${SSH_CONNECTION:-} ]]; then
     read -r _ _ _ live_port <<< "$SSH_CONNECTION"
     detected+=$'\n'$live_port
@@ -485,6 +513,17 @@ check_redirect_conflicts() {
   }' <<< "$rules")
 }
 
+install_setup_dependencies() {
+  local module
+  local -a packages=(ufw iptables fail2ban python3-systemd curl ca-certificates
+                     iproute2 iputils-ping traceroute python3 procps util-linux)
+  for module in "${modules[@]}"; do
+    if [[ $module == perf ]]; then packages+=(sysbench fio); break; fi
+  done
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y "${packages[@]}"
+}
+
 setup_vps() {
   local port csv prior_mode id try
   local -a ssh_ports=()
@@ -497,8 +536,11 @@ setup_vps() {
 
   if [[ -f /usr/local/sbin/vps-init-firewall ]]; then
     prior_mode=$(sed -n 's/^firewall_mode=//p' /usr/local/sbin/vps-init-firewall)
+    [[ $prior_mode == ufw || $prior_mode == iptables ]] || die '无法识别之前的防火墙模式。'
+    if [[ $firewall == auto ]]; then firewall=$prior_mode; fi
     [[ $prior_mode == "$firewall" ]] || die "现有防火墙模式为 $prior_mode，请沿用该模式。"
   fi
+  if [[ $firewall == auto ]]; then detect_firewall; fi
   check_firewall
   find_ssh_ports
   check_redirect_conflicts
@@ -509,10 +551,7 @@ setup_vps() {
   printf 'SSH 放行及保护端口 %s\n' "$csv"
   printf '防火墙模式 %s\n' "$firewall"
 
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y \
-    ufw iptables fail2ban python3-systemd curl ca-certificates \
-    iproute2 iputils-ping traceroute python3 procps util-linux
+  install_setup_dependencies
   staging=$(mktemp -d)
   trap 'rm -rf -- "$staging"' EXIT
 
@@ -550,6 +589,7 @@ EOF
   exec 9>&-
 }
 
+# Default settings for a new VPS.
 mode=setup
 ssh_port=22
 vless_port=51154
@@ -559,7 +599,7 @@ hop_rule=
 hop_explicit=0
 interactive=0
 dry_run=0
-firewall=ufw
+firewall=auto
 bench_selection=
 bench_user=
 modules=()
@@ -575,6 +615,7 @@ while (( $# )); do
     -h|--help) usage; exit 0 ;;
     --interactive) interactive=1; shift ;;
     --dry-run) dry_run=1; shift ;;
+    --no-bench) bench_selection=off; shift ;;
     --ssh-port|--firewall|--bench|--bench-user|--vless-port|--hy2-port|--hop-range|--allow)
       (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "$1 缺少参数。"
       case $1 in
@@ -592,23 +633,40 @@ while (( $# )); do
   esac
 done
 
-[[ $firewall == ufw || $firewall == iptables ]] || die '--firewall 仅支持 ufw 或 iptables。'
+[[ $firewall == auto || $firewall == ufw || $firewall == iptables ]] ||
+  die '--firewall 仅支持 auto、ufw 或 iptables。'
 if [[ $mode == setup ]]; then
   if (( interactive )); then prompt_ports; fi
   if [[ $hy2_port == off ]] && (( ! hop_explicit )); then hop_range=off; fi
   validate_ports
-  if (( dry_run )); then print_port_plan; exit 0; fi
 elif (( interactive || dry_run )); then
   die '--interactive 和 --dry-run 仅用于 setup。'
 fi
-if [[ $mode == bench && -z $bench_selection ]]; then bench_selection=menu; fi
-if [[ -n $bench_selection ]]; then select_modules "$bench_selection"; fi
+if [[ -z $bench_selection ]]; then
+  if [[ $mode == bench ]] || (( interactive )); then bench_selection=menu; else bench_selection=all; fi
+fi
+select_modules "$bench_selection"
+
+if (( dry_run )); then
+  print_port_plan
+  printf '防火墙模式 %s\n' "$firewall"
+  printf '测速模块 %s\n' "${modules[*]:-跳过}"
+  exit 0
+fi
 
 if (( ${#modules[@]} )); then
   external_bench=0
   for module in "${modules[@]}"; do
     case $module in *-full) external_bench=1 ;; esac
   done
+  if (( external_bench )) && [[ $EUID == 0 && -z $bench_user && $bench_selection == menu ]] &&
+    [[ -z ${SUDO_USER:-} || $SUDO_USER == root ]]; then
+    read -r -p '完整报告会执行第三方代码，是否以 root 运行？[y/N] > ' answer
+    case $answer in
+      y|Y|yes|YES) bench_user=root ;;
+      *) die '未授权完整报告，请重新选择原生模块或指定普通账号。' ;;
+    esac
+  fi
   if [[ $bench_user == root ]]; then
     [[ $EUID == 0 ]] || die '以 root 测速需要先使用 root 登录或 sudo 执行。'
     if (( external_bench )); then
@@ -627,13 +685,23 @@ if (( ${#modules[@]} )); then
   fi
 fi
 
-if [[ $mode == setup ]]; then setup_vps; fi
+if [[ $mode == setup ]]; then
+  setup_vps
+  printf '\n初始化完成。\n'
+fi
 if (( ${#modules[@]} )); then
+  printf '\n开始测速：%s\n' "${modules[*]}"
+  bench_rc=0
   # Run as the selected account.
   if [[ $EUID == 0 && $bench_user != root ]]; then
     runuser -u "$bench_user" -- bash -c "$(declare -f bench_get bench_public_ip bench_quality bench_ip bench_trace bench_hardware bench_perf bench_full benchmark_payload)"$'\nset -euo pipefail\nbenchmark_payload "$@"' \
-      vps-bench "${modules[@]}"
+      vps-bench "${modules[@]}" || bench_rc=$?
   else
-    ( benchmark_payload "${modules[@]}" )
+    ( benchmark_payload "${modules[@]}" ) || bench_rc=$?
   fi
+  if (( bench_rc )); then
+    printf '%s\n' '测速结束，部分项目失败；可使用 bench 子命令单独重测。' >&2
+    exit "$bench_rc"
+  fi
+  printf '\n测速结束。\n'
 fi
