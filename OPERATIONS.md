@@ -90,6 +90,8 @@ sudo iptables -w -D INPUT -p tcp --dport 8443 -m comment --comment vps-manual -j
 
 确认当前监听方式。`sshd -T` 显示配置计算结果，`ss` 显示实际监听。
 
+初始化脚本自动启用新 SSH 端口时，可能使用 `/etc/ssh/sshd_config.d/60-vps-init-ports.conf` 或 `/etc/systemd/system/ssh.socket.d/zz-vps-init-ports.conf` 保留新旧监听。后续关闭旧端口前，应一起核对这些配置与原有 SSH 配置。
+
 ```bash
 sudo /usr/sbin/sshd -T | grep '^port '
 sudo ss -lntp | grep -E 'sshd|:22[[:space:]]'

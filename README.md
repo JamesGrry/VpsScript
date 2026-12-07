@@ -4,11 +4,22 @@
 
 ## 1. 一键执行（推荐）
 
-以 root 登录 VPS，执行下面一条命令。缺少 curl 时会自动安装。普通账号请在命令前加 `sudo`。
+以 root 登录 VPS，直接执行。
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/JamesGrry/VpsScript/main/vps-init.sh)
+```
+
+<details>
+<summary>没有 curl，或通过普通账号 sudo 执行</summary>
+
+以下入口会自动安装缺少的 curl，确认脚本获取成功再执行。普通账号请在命令前加 `sudo`。
 
 ```bash
 bash -c 'set -e; command -v curl >/dev/null || { apt-get update && DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y curl ca-certificates; }; script=$(curl -fsSL --proto =https --proto-redir =https https://raw.githubusercontent.com/JamesGrry/VpsScript/main/vps-init.sh); test -n "$script"; bash -c "$script" vps-init "$@"' vps-init
 ```
+
+</details>
 
 默认自动完成：
 
@@ -27,6 +38,12 @@ bash -c 'set -e; command -v curl >/dev/null || { apt-get update && DEBIAN_FRONTE
 | IPv4 UDP 转发 | UDP | 20000–20100 → 51155 |
 
 云厂商的安全组需另外放行实际使用的外部端口。如果主机由其他防火墙管理或已有冲突规则，脚本会提示并停止。
+
+交互终端检测到 SSH 仅监听 22 时，会询问新的端口。回车保留 22；输入新端口会尝试配置并验证新监听，旧端口暂时保留。最后的初始化结果会显示实际监听、新端口和转发验证。
+
+UDP 跳跃范围在 IPv4 NAT 的 PREROUTING 处理，UFW/INPUT 放行转发后的 51155。结果汇总会单独显示该范围及校验状态。
+
+默认只在终端显示初始化进度和测速主要指标，详细日志留在 `/var/tmp`，结束时显示文件路径。
 
 ## 2. 按需选择或下载编辑
 
@@ -59,7 +76,7 @@ sudo bash ./vps-init.sh --ssh-port 2222 --vless-port 31154 \
 sudo bash ./vps-init.sh --vless-port off --hy2-port off --allow 443/tcp --no-bench
 ```
 
-`--ssh-port` 配置防火墙和 Fail2ban，SSH 服务自身的监听端口需单独修改。`--firewall ufw` 或 `--firewall iptables` 可显式指定主机防火墙。`off` 跳过此次新建规则，旧服务器变更请参照运维手册。
+`--ssh-port` 指定 SSH 新端口，同时保留现有监听和防护；确认新端口可以独立登录后再关闭旧端口。`--ssh-port 22` 可跳过默认端口询问。`--firewall ufw` 或 `--firewall iptables` 可显式指定主机防火墙。
 
 ## 3. 测速项目
 

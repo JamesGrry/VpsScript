@@ -18,7 +18,7 @@ bench 子命令默认打开菜单，也可指定逗号分隔的模块。
 示例  sudo bash vps-init.sh setup --ssh-port 2222 --bench network,ip
       bash vps-init.sh bench --bench bgp4,bgp6
 
---ssh-port 配置防火墙和 Fail2ban，同时保留已探测到的 SSH 端口。
+--ssh-port 启用指定的 SSH 端口，同时保留现有监听，避免远程断连。
 --firewall auto 自动识别 UFW 或常见的原生 iptables 防火墙。
 --interactive 逐项确认端口并选择测速模块，可用 --bench 覆盖测速选项。
 --allow 可重复指定。--dry-run 只检查并显示计划，无需 sudo。
@@ -26,7 +26,18 @@ bench 子命令默认打开菜单，也可指定逗号分隔的模块。
 EOF
 }
 
-die() { printf '%s\n' "$*" >&2; exit 1; }
+die() {
+  printf '%s\n' "$*" >&2
+  if [[ -n ${setup_log:-} ]]; then
+    printf '[失败] %s\n详细日志：%s\n' "$*" "$setup_log" >&3
+  fi
+  exit 1
+}
+
+setup_message() {
+  printf '%s\n' "$*"
+  if [[ -n ${setup_log:-} ]]; then printf '%s\n' "$*" >&3; fi
+}
 
 valid_port() {
   [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
@@ -36,6 +47,8 @@ prompt_ports() {
   local answer item extras
   [[ -t 0 ]] || die '端口向导需要交互终端，请使用命令行参数。'
   read -r -p "SSH TCP 端口 [$ssh_port] > " answer
+  ssh_prompt_done=1
+  if [[ -n $answer ]]; then ssh_port_explicit=1; fi
   ssh_port=${answer:-$ssh_port}
   read -r -p "VLESS TCP 端口 [$vless_port]，输入 off 跳过 > " answer
   vless_port=${answer:-$vless_port}
@@ -162,55 +175,78 @@ bench_public_ip() {
   printf '%s\n' "$address"
 }
 
+bench_record() {
+  printf '%s\n' "$*" >> "$benchmark_log"
+}
+
 bench_quality() {
-  local family=$1 target=1.1.1.1
+  local family=$1 target=1.1.1.1 raw loss avg metrics
   [[ $family != 6 ]] || target=2606:4700:4700::1111
-  printf '\nIPv%s 网络质量（单一 Cloudflare 测试目标）\n' "$family"
+  printf '\n[网络 IPv%s] Cloudflare 单目标测试\n' "$family"
   if command -v ip >/dev/null; then
-    if ! ip "-$family" route get "$target"; then
-      printf '%s\n' '到测试目标无可用路由，跳过。'
+    if raw=$(ip "-$family" route get "$target" 2>&1); then
+      bench_record "$raw"
+    else
+      bench_record "$raw"
+      printf '  路由不可用，跳过 IPv%s。\n' "$family"
       if [[ $family == 6 ]]; then return 0; else return 1; fi
     fi
   fi
   if command -v ping >/dev/null; then
-    LC_ALL=C ping "-$family" -c 4 -W 2 "$target" ||
-      printf '%s\n' 'ICMP 探测失败或存在丢包。'
+    raw=$(LC_ALL=C ping "-$family" -c 4 -W 2 "$target" 2>&1) || true
+    bench_record "$raw"
+    loss=$(awk '/packet loss/ { for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+%$/) print $i }' <<< "$raw")
+    avg=$(awk '/min\/avg\/max/ { for(i=1;i<=NF;i++) if($i=="=") { split($(i+1),a,"/"); print a[2] } }' <<< "$raw")
+    printf '  ICMP   平均延迟 %s ms    丢包 %s\n' "${avg:-N/A}" "${loss:-N/A}"
   else
-    printf '%s\n' '缺少 iputils-ping，跳过 ICMP 检测。'
+    printf '%s\n' '  ICMP   缺少 ping，跳过'
   fi
-  printf '%s\n' 'HTTPS 测试，最大下载 5 MB，最长 20 秒。'
-  bench_get "-$family" --max-time 20 --max-filesize 5000000 -o /dev/null \
-    -w 'HTTP=%{http_code} TCP=%{time_connect}s TLS=%{time_appconnect}s TTFB=%{time_starttransfer}s total=%{time_total}s download=%{size_download}B speed=%{speed_download}B/s\n' \
-    'https://speed.cloudflare.com/__down?bytes=5000000'
+  if metrics=$(bench_get "-$family" --max-time 20 --max-filesize 5000000 -o /dev/null \
+    -w '%{http_code}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}\t%{time_total}\t%{size_download}\t%{speed_download}\n' \
+    'https://speed.cloudflare.com/__down?bytes=5000000' 2>>"$benchmark_log"); then
+    bench_record "HTTPS $metrics"
+    LC_ALL=C awk -F '\t' 'NF==7 {
+      printf "  HTTPS  HTTP %s    TCP %.1f ms    TLS %.1f ms    首字节 %.1f ms\n", $1, $2*1000, ($3-$2)*1000, $4*1000
+      printf "  下载   %.2f Mbps    样本 %.2f MB    总耗时 %.2f s\n", $7*8/1000000, $6/1000000, $5
+      ok=1
+    } END {exit !ok}' <<< "$metrics" || { printf '%s\n' '  HTTPS 返回的测速指标无法解析。'; return 1; }
+  else
+    bench_record "HTTPS $metrics"
+    printf '%s\n' '  HTTPS 下载失败，详情见测速日志。'
+    return 1
+  fi
 }
 
 bench_ip() {
-  local family=$1 address result prefix asns asn holder
-  printf '\nIPv%s 出口 IP 与 BGP 公告信息\n' "$family"
-  if ! address=$(bench_public_ip "$family"); then
-    printf '%s\n' '未能验证该地址族的公网出口。'
+  local family=$1 address result prefix asns asn holder raw
+  printf '\n[IP / ASN IPv%s]\n' "$family"
+  if ! address=$(bench_public_ip "$family" 2>>"$benchmark_log"); then
+    printf '%s\n' '  未能验证该地址族的公网出口。'
     if [[ $family == 6 ]]; then return 0; else return 1; fi
   fi
-  printf '公网出口 IP %s\n' "$address"
+  printf '  公网 IP    %s\n' "$address"
+  bench_record "公网出口 IP $address"
   if command -v getent >/dev/null; then
-    printf '%s\n' '主机名反向查询'
-    timeout 8 getent hosts "$address" || printf '%s\n' '无解析结果或查询超时。'
+    raw=$(timeout 8 getent hosts "$address" 2>>"$benchmark_log") || true
+    bench_record "PTR $raw"
+    if [[ -n $raw ]]; then printf '  PTR        %s\n' "$(awk 'NR==1 {print $2}' <<< "$raw")"; fi
   fi
   if ! command -v python3 >/dev/null; then
     printf '%s\n' '缺少 python3，跳过 BGP 解析。'
     return 1
   fi
   result=$(bench_get --get --data-urlencode "resource=$address" \
-    https://stat.ripe.net/data/network-info/data.json | python3 -c '
+    https://stat.ripe.net/data/network-info/data.json 2>>"$benchmark_log" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
 if r.get("status") != "ok":
     sys.exit(1)
 d = r["data"]
 print(str(d.get("prefix") or "N/A") + "\t" + " ".join(str(a) for a in d.get("asns") or []))
-') || { printf '%s\n' 'RIPEstat 公告查询失败。'; return 1; }
+') || { printf '%s\n' '  RIPEstat 公告查询失败。'; return 1; }
   IFS=$'\t' read -r prefix asns <<< "$result"
-  printf '公告前缀 %s\n' "$prefix"
+  printf '  公告前缀   %s\n' "$prefix"
+  bench_record "BGP $result"
   if [[ -z $asns ]]; then
     printf '%s\n' '未返回起源 ASN。'
     return 0
@@ -218,70 +254,130 @@ print(str(d.get("prefix") or "N/A") + "\t" + " ".join(str(a) for a in d.get("asn
   for asn in $asns; do
     [[ $asn =~ ^[0-9]+$ ]] || continue
     holder=$(bench_get --get --data-urlencode "resource=AS$asn" \
-      https://stat.ripe.net/data/as-overview/data.json | python3 -c '
+      https://stat.ripe.net/data/as-overview/data.json 2>>"$benchmark_log" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
 if r.get("status") != "ok":
     sys.exit(1)
 print(r["data"].get("holder") or "N/A")
 ') || holder='名称查询失败'
-    printf 'AS%s %s\n' "$asn" "$holder"
+    printf '  AS%-8s %s\n' "$asn" "$holder"
+    bench_record "AS$asn $holder"
   done
 }
 
 bench_trace() {
-  local family=$1 target=1.1.1.1
+  local family=$1 target=1.1.1.1 raw rc=0
   [[ $family != 6 ]] || target=2606:4700:4700::1111
-  printf '\nIPv%s 出站路由 → %s\n' "$family" "$target"
-  if command -v ip >/dev/null && ! ip "-$family" route get "$target" >/dev/null 2>&1; then
-    printf '%s\n' '到测试目标无可用路由，跳过。'
+  printf '\n[路由 IPv%s] → %s\n' "$family" "$target"
+  if command -v ip >/dev/null && ! ip "-$family" route get "$target" >>"$benchmark_log" 2>&1; then
+    printf '%s\n' '  到测试目标无可用路由，跳过。'
     if [[ $family == 6 ]]; then return 0; else return 1; fi
   fi
-  if command -v traceroute >/dev/null; then
-    timeout 45 traceroute "-$family" -n -q 1 -w 2 -m 20 "$target"
+  if ! command -v traceroute >/dev/null; then
+    printf '%s\n' '  缺少 traceroute，跳过。'
+    return 1
+  fi
+  raw=$(LC_ALL=C timeout 45 traceroute "-$family" -n -q 1 -w 2 -m 20 "$target" 2>&1) || rc=$?
+  bench_record "$raw"
+  awk -v target="$target" '$1 ~ /^[0-9]+$/ {
+      hops++; if($2 != "*"){reply++; last=$2; if($2==target) reached=1}
+    } END {
+      printf "  响应 %d/%d 跳    最后响应 %s    %s\n",reply,hops,(last?last:"N/A"),(reached?"到达目标":"未观察到目标响应")
+    }' <<< "$raw"
+  return "$rc"
+}
+
+bench_hardware() {
+  local raw
+  printf '\n[硬件概况]\n'
+  raw=$(uname -m -r); bench_record "$raw"; printf '  架构/内核  %s\n' "$raw"
+  if command -v lscpu >/dev/null; then
+    raw=$(LC_ALL=C lscpu 2>&1) || true
+    bench_record "$raw"
+    awk -F ':' '/^(Model name|CPU\(s\)|Hypervisor vendor|Virtualization type):/ {
+      sub(/^[[:space:]]+/, "", $2); printf "  %-18s %s\n", $1, $2
+    }' <<< "$raw"
+  fi
+  if command -v free >/dev/null; then
+    raw=$(LC_ALL=C free -h 2>&1) || true
+    bench_record "$raw"
+    awk '/^Mem:/ {printf "  内存       总量 %s    已用 %s    可用 %s\n",$2,$3,$7}
+         /^Swap:/ {printf "  Swap       总量 %s    已用 %s\n",$2,$3}' <<< "$raw"
+  fi
+  raw=$(LC_ALL=C df -hT / 2>&1) || true
+  bench_record "$raw"
+  awk 'NR==2 {printf "  根磁盘     总量 %s    可用 %s    使用率 %s\n",$3,$5,$6}' <<< "$raw"
+  if command -v lsblk >/dev/null; then
+    LC_ALL=C lsblk -o NAME,SIZE,TYPE,FSTYPE >>"$benchmark_log" 2>&1 || true
+  fi
+  uptime >>"$benchmark_log" 2>&1 || true
+}
+
+bench_cpu_result() {
+  local threads=$1 raw
+  if raw=$(LC_ALL=C sysbench cpu --threads="$threads" --time=5 --cpu-max-prime=10000 run 2>&1); then
+    bench_record "$raw"
+    awk -v n="$threads" '/events per second:/ {
+      printf "  CPU        %s 线程  %.2f events/s\n",n,$NF; ok=1
+    } END{exit !ok}' <<< "$raw" ||
+      { printf '  CPU        %s 线程：指标无法解析，详情见日志。\n' "$threads"; return 1; }
   else
-    printf '%s\n' '缺少 traceroute，请安装 Ubuntu/Debian 官方仓库中的 traceroute。'
+    bench_record "$raw"
+    printf '  CPU        %s 线程：测试失败，详情见日志。\n' "$threads"
     return 1
   fi
 }
 
-bench_hardware() {
-  printf '\n硬件概况\n'
-  uname -m -r
-  uptime || true
-  command -v lscpu >/dev/null && LC_ALL=C lscpu || true
-  command -v free >/dev/null && free -h || true
-  df -hT /
-  command -v lsblk >/dev/null && lsblk -o NAME,SIZE,TYPE,FSTYPE || true
-  printf '%s\n' '性能实测请选 perf 模块。'
+bench_fio_result() {
+  local label=$1 direction=$2 raw metrics bandwidth iops
+  shift 2
+  if raw=$(timeout 30 fio --output-format=json "$@" 2>>"$benchmark_log"); then
+    bench_record "$raw"
+    if ! command -v python3 >/dev/null ||
+      ! metrics=$(python3 -c '
+import json, sys
+r = json.load(sys.stdin)["jobs"][0]
+if r.get("error", 0):
+    sys.exit(1)
+d = r[sys.argv[1]]
+print("{:.2f}\t{:.1f}".format(d["bw"]/1024, d["iops"]))
+' "$direction" <<< "$raw" 2>>"$benchmark_log"); then
+      printf '  %s：指标无法解析，详情见日志。\n' "$label"
+      return 1
+    fi
+    IFS=$'\t' read -r bandwidth iops <<< "$metrics"
+    printf '  %-12s %s MiB/s    %s IOPS\n' "$label" "$bandwidth" "$iops"
+  else
+    bench_record "$raw"
+    printf '  %s：测试失败，详情见日志。\n' "$label"
+    return 1
+  fi
 }
 
 bench_perf() {
   local available_kb filesystem threads failed=0
-  printf '\n有界 CPU 与磁盘性能测试\n'
+  printf '\n[CPU / 磁盘性能] 小规模短时测试\n'
   if command -v sysbench >/dev/null; then
-    sysbench cpu --threads=1 --time=5 --cpu-max-prime=10000 run || failed=1
+    bench_cpu_result 1 || failed=1
     threads=$(nproc 2>/dev/null || printf '1')
     (( threads <= 4 )) || threads=4
-    if (( threads > 1 )); then
-      sysbench cpu --threads="$threads" --time=5 --cpu-max-prime=10000 run || failed=1
-    fi
+    if (( threads > 1 )); then bench_cpu_result "$threads" || failed=1; fi
   else
-    printf '%s\n' '未安装 sysbench，跳过 CPU 性能测试。'
+    printf '%s\n' '  CPU        未安装 sysbench，跳过'
   fi
   if command -v fio >/dev/null && [[ $(fio --version 2>/dev/null) == fio-* ]]; then
     filesystem=$(stat -f -c %T .)
     available_kb=$(df -Pk . | awk 'NR==2 {print $4}')
     if [[ $filesystem == tmpfs || $filesystem == ramfs ]]; then
-      printf '%s\n' '测试目录是内存文件系统，跳过磁盘测试。'
+      printf '%s\n' '  磁盘       测试目录为内存文件系统，跳过'
     elif [[ ! $available_kb =~ ^[0-9]+$ ]] || (( available_kb < 131072 )); then
-      printf '%s\n' '剩余空间不足 128 MiB，跳过磁盘测试。'
+      printf '%s\n' '  磁盘       剩余空间不足，跳过'
     else
-      printf '测试文件位于 %s，最多 64 MiB。\n' "$PWD"
-      if timeout 30 fio --name=seqwrite --filename=fio-sample.bin --size=64M \
+      if bench_fio_result '顺序写入' write --name=seqwrite --filename=fio-sample.bin --size=64M \
         --rw=write --bs=1M --direct=1 --ioengine=psync --fsync_on_close=1 \
         --runtime=10 --group_reporting; then
-        timeout 30 fio --name=randread --filename=fio-sample.bin --size=64M \
+        bench_fio_result '4K 随机读取' read --name=randread --filename=fio-sample.bin --size=64M \
           --io_size=16M --rw=randread --bs=4k --direct=1 --ioengine=psync \
           --runtime=10 --group_reporting || failed=1
       else
@@ -289,9 +385,8 @@ bench_perf() {
       fi
     fi
   else
-    printf '%s\n' '未安装 Flexible I/O Tester (fio)，跳过磁盘测试。'
+    printf '%s\n' '  磁盘       未安装 fio，跳过'
   fi
-  printf '%s\n' '需要性能工具时，可从系统 apt 仓库安装 sysbench fio。'
   return "$failed"
 }
 
@@ -326,9 +421,10 @@ bench_full() {
 }
 
 benchmark_payload() {
-  local work module part failed=0
+  local work module part failed=0 benchmark_log
   local -A completed=()
   local -a parts
+  benchmark_log=$(mktemp /var/tmp/vps-bench.XXXXXXXX.log) || return 1
   work=$(mktemp -d /var/tmp/vps-bench.XXXXXXXX) || return 1
   trap 'rm -rf -- "$work"' EXIT
   cd "$work" || exit 1
@@ -341,6 +437,7 @@ benchmark_payload() {
     for part in "${parts[@]}"; do
       if [[ -n ${completed[$part]+x} ]]; then continue; fi
       completed[$part]=1
+      bench_record "========= $part ========="
       case $part in
         quality4|quality6) bench_quality "${part: -1}" || failed=1 ;;
         bgp4|bgp6) bench_ip "${part: -1}" || failed=1 ;;
@@ -351,6 +448,9 @@ benchmark_payload() {
       esac
     done
   done
+  printf '\n结果参考：ICMP 丢包越低越好；延迟随目标距离变化，5 MB 下载仅为单目标短时样本。\n'
+  printf 'CPU 分数应对比同版本、同线程数；磁盘结果代表 1 MiB 顺序写入及 4 KiB 随机读取小样本。\n'
+  printf '原生测速详细日志：%s\n' "$benchmark_log"
   exit "$failed"
 }
 
@@ -426,11 +526,127 @@ find_ssh_ports() {
   fi
   if systemctl is-active --quiet ssh.socket; then
     detected+=$'\n'$(systemctl show ssh.socket -p Listen --value |
-      awk '{ for (i=1; i<=NF; i++) if ($i ~ /:[0-9]+$/) { sub(/^.*:/, "", $i); print $i } }')
+      awk '{ for (i=1; i<=NF; i++) if ($i ~ /:[0-9]+$/ || $i ~ /^[0-9]+$/) { sub(/^.*:/, "", $i); print $i } }')
+  fi
+  while IFS= read -r port; do
+    if valid_port "$port"; then actual_ssh_ports+=("$port"); fi
+  done < <(printf '%s\n' "$detected" | sort -nu)
+}
+
+choose_ssh_port() {
+  local answer port
+  if (( ! ssh_port_explicit )) && [[ $ssh_port == 22 ]] && (( ${#actual_ssh_ports[@]} )); then
+    if (( ${#actual_ssh_ports[@]} == 1 )) && [[ ${actual_ssh_ports[0]} == 22 ]]; then
+      if (( ! ssh_prompt_done )) && [[ -t 0 ]]; then
+        setup_message '检测到 SSH 正在使用默认端口 22。输入新的 SSH TCP 端口，直接回车保留 22：'
+        while read -r answer; do
+          [[ -n $answer ]] || break
+          if valid_port "$answer" && [[ $answer != "$vless_port" ]]; then
+            ssh_port=$answer
+            break
+          fi
+          setup_message '端口无效或与 TCP 服务冲突，请重新输入（回车保留 22）：'
+        done
+      fi
+    else
+      for port in "${actual_ssh_ports[@]}"; do
+        if [[ $port != 22 ]]; then ssh_port=$port; break; fi
+      done
+    fi
   fi
   while IFS= read -r port; do
     if valid_port "$port"; then ssh_ports+=("$port"); fi
-  done < <(printf '%s\n' "$ssh_port" "$detected" | sort -nu)
+  done < <(printf '%s\n' "$ssh_port" "${actual_ssh_ports[@]}" | sort -nu)
+}
+
+ssh_listener_ok() {
+  ss -Hltnp "sport = :$1" | grep -Eq '"(sshd|systemd)"'
+}
+
+check_ssh_listeners() {
+  local port
+  for port in "$@"; do
+    if ! ssh_listener_ok "$port"; then return 1; fi
+  done
+}
+
+wait_ssh_listeners() {
+  local attempt
+  for attempt in {1..5}; do
+    if check_ssh_listeners "$@"; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+enable_new_ssh_port() {
+  local file unit old_file="$staging/ssh-config.previous" new_file="$staging/ssh-config.new"
+  local port socket_mode=0 token address found=0 settings
+  local -a bindings=()
+  if systemctl is-active --quiet ssh.socket; then
+    socket_mode=1
+    unit=ssh.socket
+    file=/etc/systemd/system/ssh.socket.d/zz-vps-init-ports.conf
+    if systemctl is-active --quiet ssh.service &&
+      [[ $(systemctl show ssh.service -p KillMode --value) != process ]]; then
+      printf '%s\n' 'SSH socket 使用非标准 KillMode，跳过自动修改。' >&2
+      return 1
+    fi
+    settings=$(systemctl show ssh.socket -p Listen --value) || return 1
+    # Retain the listening addresses already used by this socket.
+    while IFS= read -r token; do
+      if [[ $token =~ ^(.+):([0-9]+)$ ]]; then
+        address=${BASH_REMATCH[1]}
+        if [[ $address == '*' ]]; then bindings+=("$ssh_port"); else bindings+=("$address:$ssh_port"); fi
+      elif valid_port "$token"; then bindings+=("$ssh_port"); fi
+    done < <(printf '%s\n' "$settings" | tr '[:space:]' '\n')
+    (( ${#bindings[@]} )) || return 1
+  else
+    if systemctl is-active --quiet ssh.service; then unit=ssh.service
+    elif systemctl is-active --quiet sshd.service; then unit=sshd.service
+    else printf '%s\n' '无法识别运行中的 SSH 服务。' >&2; return 1; fi
+    file=/etc/ssh/sshd_config.d/60-vps-init-ports.conf
+  fi
+  [[ ! -L $file ]] || return 1
+  if [[ -e $file ]]; then cp -p -- "$file" "$old_file" || return 1; found=1; fi
+  mkdir -p -- "${file%/*}" || return 1
+
+  if (( socket_mode )); then
+    {
+      if (( found )); then cat "$old_file"; fi
+      printf '\n[Socket]\n'
+      printf '%s\n' "${bindings[@]}" | sort -u | while IFS= read -r token; do
+        printf 'ListenStream=%s\n' "$token"
+      done
+    } > "$new_file" || return 1
+  else
+    printf 'Port %s\n' "${ssh_ports[@]}" > "$new_file" || return 1
+  fi
+  install -m 0644 "$new_file" "$file" || return 1
+  if (( socket_mode )); then
+    if systemctl daemon-reload && systemctl restart "$unit" && wait_ssh_listeners "${ssh_ports[@]}"; then
+      return 0
+    fi
+  else
+    if sshd -t && settings=$(sshd -T | awk '$1=="port" {print $2}'); then
+      local config_ok=1
+      for port in "${ssh_ports[@]}"; do
+        if ! grep -Fxq -- "$port" <<< "$settings"; then config_ok=0; fi
+      done
+      if (( config_ok )) && systemctl reload "$unit" && wait_ssh_listeners "${ssh_ports[@]}"; then
+        return 0
+      fi
+    fi
+  fi
+
+  printf '%s\n' '新 SSH 监听验证失败，正在恢复原有配置。' >&2
+  if (( found )); then cp -p -- "$old_file" "$file" || return 1; else rm -f -- "$file" || return 1; fi
+  if (( socket_mode )); then
+    systemctl daemon-reload && systemctl restart "$unit" || true
+  else
+    sshd -t && systemctl reload "$unit" || true
+  fi
+  return 1
 }
 
 install_firewall_service() {
@@ -484,6 +700,13 @@ apply_firewall_rules() {
     iptables -w -t nat -I PREROUTING 1 "${redirect[@]}"
 }
 
+verify_hop_rule() {
+  [[ -n $hop_rule ]] || return 0
+  iptables -w -t nat -C PREROUTING -p udp -m addrtype --dst-type LOCAL \
+    --dport "$hop_rule" -j REDIRECT --to-ports "$hy2_port" ||
+    iptables -w -t nat -C PREROUTING -p udp --dport "$hop_rule" -j REDIRECT --to-ports "$hy2_port"
+}
+
 check_redirect_conflicts() {
   local rules range target first last port start=0 end=0
   command -v iptables >/dev/null || return 0
@@ -525,8 +748,8 @@ install_setup_dependencies() {
 }
 
 setup_vps() {
-  local port csv prior_mode id try
-  local -a ssh_ports=()
+  local port csv prior_mode id try new_ssh=0
+  local -a ssh_ports=() actual_ssh_ports=()
   [[ $EUID == 0 ]] || die '初始化需要管理员权限，请在 VPS 上使用 sudo bash。'
   [[ -r /etc/os-release && -d /run/systemd/system ]] || die '只支持使用 systemd 的 Ubuntu/Debian VPS。'
   id=$(awk -F= '$1 == "ID" {gsub(/"/, "", $2); print $2}' /etc/os-release)
@@ -534,6 +757,7 @@ setup_vps() {
   exec 9>/run/lock/vps-init.lock
   flock -n 9 || die '已有一个 VPS 初始化进程正在运行。'
 
+  setup_message '[1/4] 检查现有 SSH 和防火墙'
   if [[ -f /usr/local/sbin/vps-init-firewall ]]; then
     prior_mode=$(sed -n 's/^firewall_mode=//p' /usr/local/sbin/vps-init-firewall)
     [[ $prior_mode == ufw || $prior_mode == iptables ]] || die '无法识别之前的防火墙模式。'
@@ -543,18 +767,27 @@ setup_vps() {
   if [[ $firewall == auto ]]; then detect_firewall; fi
   check_firewall
   find_ssh_ports
+  choose_ssh_port
   check_redirect_conflicts
   for port in "${ssh_ports[@]}"; do
     [[ $port != "$vless_port" ]] || die "现有 SSH 占用 VLESS 的 TCP $port，请先处理端口冲突。"
   done
+  if (( ${#actual_ssh_ports[@]} )) &&
+    ! printf '%s\n' "${actual_ssh_ports[@]}" | grep -Fxq -- "$ssh_port"; then
+    new_ssh=1
+    if command -v ss >/dev/null && [[ -n $(ss -Hltn "sport = :$ssh_port") ]]; then
+      die "TCP $ssh_port 已被其他服务占用，请选择其他 SSH 端口。"
+    fi
+  fi
   csv=$(IFS=,; printf '%s' "${ssh_ports[*]}")
-  printf 'SSH 放行及保护端口 %s\n' "$csv"
-  printf '防火墙模式 %s\n' "$firewall"
+  setup_message "      防火墙 $firewall | SSH 放行端口 $csv"
 
+  setup_message '[2/4] 安装系统依赖与测速工具，请稍候'
   install_setup_dependencies
   staging=$(mktemp -d)
   trap 'rm -rf -- "$staging"' EXIT
 
+  setup_message '[3/4] 应用入站、UDP 转发和持久化规则'
   if [[ $firewall == ufw ]]; then
     for port in "${ssh_ports[@]}" "${tcp_ports[@]}"; do ufw allow "$port/tcp"; done
     # PREROUTING has already applied REDIRECT when the packet reaches INPUT.
@@ -564,7 +797,15 @@ setup_vps() {
     systemctl enable ufw.service
   fi
   install_firewall_service
+  systemctl is-enabled --quiet vps-init-firewall.service
+  systemctl is-active --quiet vps-init-firewall.service
+  if [[ -n $hop_rule ]]; then
+    verify_hop_rule || die "未找到 UDP $hop_range → $hy2_port 转发规则。"
+    hop_verified=1
+    setup_message "      [OK] IPv4 UDP $hop_range → $hy2_port 转发已验证"
+  fi
 
+  setup_message '[4/4] 配置 Fail2ban 及 SSH 监听'
   cat > "$staging/99-vps-init.local" <<EOF
 [sshd]
 enabled = true
@@ -584,14 +825,57 @@ EOF
     sleep 1
   done
   fail2ban-client status sshd
-  printf '\n请在云防火墙配置相同的外部入站端口。\n'
-  print_port_plan
+  if (( new_ssh )); then
+    if enable_new_ssh_port; then
+      ssh_changed=1
+      setup_message "      [OK] SSH 新端口 $ssh_port 已开始监听，原有端口保留"
+    else
+      ssh_change_failed=1
+      setup_message "      [失败] SSH 新端口 $ssh_port 未获验证，已尝试恢复原配置"
+    fi
+  fi
+  configured_ssh_ports=("${ssh_ports[@]}")
+  for port in "${ssh_ports[@]}"; do
+    if ssh_listener_ok "$port"; then listening_ssh_ports+=("$port"); fi
+  done
   exec 9>&-
+}
+
+setup_error() {
+  local rc=$?
+  printf '\n[失败] 初始化中断（退出码 %s）\n详细日志：%s\n' "$rc" "$setup_log" >&3
+  tail -n 8 -- "$setup_log" >&3 || true
+  exit "$rc"
+}
+
+print_setup_summary() {
+  printf '\n========== VPS 初始化结果 ==========\n'
+  printf '主机防火墙       %s\n' "$firewall"
+  printf 'SSH 实际监听     %s\n' "${listening_ssh_ports[*]:-未检测到}"
+  printf 'SSH 放行端口     %s\n' "${configured_ssh_ports[*]:-无}"
+  if (( ssh_changed )); then
+    printf '新 SSH 端口      %s（先从新会话测试登录，再关闭旧端口）\n' "$ssh_port"
+  elif (( ssh_change_failed )); then
+    printf '新 SSH 端口      %s 启用失败，请保留原登录会话并查看日志\n' "$ssh_port"
+  fi
+  printf '其他 TCP 放行    %s\n' "${tcp_ports[*]:-无}"
+  printf 'UDP 直连放行     %s\n' "${udp_ports[*]:-无}"
+  if (( hop_verified )); then
+    printf 'UDP 跳跃转发     %s → %s (IPv4，已验证)\n' "$hop_range" "$hy2_port"
+  else
+    printf 'UDP 跳跃转发     未配置\n'
+  fi
+  printf '规则持久化       vps-init-firewall.service 已启用\n'
+  printf 'SSH 防护         Fail2ban 已验证\n'
+  printf '云防火墙         请放行上述实际外部端口及 UDP 跳跃范围\n'
+  printf '初始化日志       %s\n' "$setup_log"
 }
 
 # Default settings for a new VPS.
 mode=setup
 ssh_port=22
+ssh_port_explicit=0
+ssh_prompt_done=0
 vless_port=51154
 hy2_port=51155
 hop_range=20000-20100
@@ -606,6 +890,12 @@ modules=()
 extra_ports=()
 tcp_ports=()
 udp_ports=()
+setup_log=
+hop_verified=0
+ssh_changed=0
+ssh_change_failed=0
+configured_ssh_ports=()
+listening_ssh_ports=()
 
 case ${1:-} in
   setup|bench) mode=$1; shift ;;
@@ -619,7 +909,7 @@ while (( $# )); do
     --ssh-port|--firewall|--bench|--bench-user|--vless-port|--hy2-port|--hop-range|--allow)
       (( $# >= 2 )) && [[ -n $2 && $2 != --* ]] || die "$1 缺少参数。"
       case $1 in
-        --ssh-port) ssh_port=$2 ;;
+        --ssh-port) ssh_port=$2; ssh_port_explicit=1 ;;
         --vless-port) vless_port=$2 ;;
         --hy2-port) hy2_port=$2 ;;
         --hop-range) hop_range=$2; hop_explicit=1 ;;
@@ -686,22 +976,34 @@ if (( ${#modules[@]} )); then
 fi
 
 if [[ $mode == setup ]]; then
-  setup_vps
-  printf '\n初始化完成。\n'
+  [[ $EUID == 0 ]] || die '初始化需要管理员权限，请使用 root 或 sudo。'
+  setup_log=$(mktemp /var/tmp/vps-init.XXXXXXXX.log)
+  exec 3>&1
+  set -E
+  trap setup_error ERR
+  setup_vps >> "$setup_log" 2>&1
+  trap - ERR
+  set +E
+  printf '\n初始化阶段结束。\n'
 fi
+bench_rc=0
 if (( ${#modules[@]} )); then
-  printf '\n开始测速：%s\n' "${modules[*]}"
-  bench_rc=0
+  printf '\n========== VPS 测速结果 ==========\n'
   # Run as the selected account.
   if [[ $EUID == 0 && $bench_user != root ]]; then
-    runuser -u "$bench_user" -- bash -c "$(declare -f bench_get bench_public_ip bench_quality bench_ip bench_trace bench_hardware bench_perf bench_full benchmark_payload)"$'\nset -euo pipefail\nbenchmark_payload "$@"' \
+    runuser -u "$bench_user" -- bash -c "$(declare -f bench_get bench_public_ip bench_record bench_quality bench_ip bench_trace bench_hardware bench_cpu_result bench_fio_result bench_perf bench_full benchmark_payload)"$'\nset -euo pipefail\nbenchmark_payload "$@"' \
       vps-bench "${modules[@]}" || bench_rc=$?
   else
     ( benchmark_payload "${modules[@]}" ) || bench_rc=$?
   fi
   if (( bench_rc )); then
     printf '%s\n' '测速结束，部分项目失败；可使用 bench 子命令单独重测。' >&2
-    exit "$bench_rc"
+  else
+    printf '\n测速结束。\n'
   fi
-  printf '\n测速结束。\n'
 fi
+if [[ $mode == setup ]]; then
+  print_setup_summary
+  if (( ssh_change_failed && ! bench_rc )); then bench_rc=1; fi
+fi
+exit "$bench_rc"
